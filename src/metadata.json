@@ -1,0 +1,8 @@
+{
+    "uuid": "zellij-session-manager@local",
+    "name": "Zellij Session Manager",
+    "description": "Manage Zellij sessions from the GNOME top bar — click to focus or attach via Ghostty",
+    "shell-version": ["47", "48", "49"],
+    "version": 1,
+    "url": ""
+}
