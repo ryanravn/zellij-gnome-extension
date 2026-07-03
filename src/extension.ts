@@ -8,29 +8,157 @@ import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
 
-interface ZellijSession {
+interface MuxSession {
     name: string;
     attached: boolean;
-    exited: boolean;
+}
+
+interface MuxClient {
+    tty: string;
+    activity: number;
+    session: string;
+}
+
+interface Multiplexer {
+    /** Human-readable name, e.g. "tmux" */
+    name: string;
+    /** Single-character panel icon */
+    icon: string;
+    /** Command to list sessions */
+    listCommand(): string[];
+    /** Parse the stdout of listCommand into sessions */
+    parseSessions(stdout: string): MuxSession[];
+    /** Command to attach to a session (run inside a terminal) */
+    attachCommand(sessionName: string): string[];
+    /** Command to list attached clients, if the multiplexer supports it */
+    listClientsCommand?(): string[];
+    /** Parse the stdout of listClientsCommand */
+    parseClients?(stdout: string): MuxClient[];
+    /** Command to make an existing client display a different session */
+    switchClientCommand?(clientTty: string, sessionName: string): string[];
 }
 
 const POLL_INTERVAL_SECONDS = 3;
 const HOME = GLib.get_home_dir();
-const ZELLIJ_BIN = `${HOME}/.cargo/bin/zellij`;
 
-export default class ZellijSessionManagerExtension extends Extension {
+class TmuxMultiplexer implements Multiplexer {
+    name = "tmux";
+    icon = "T";
+
+    constructor(private bin: string) {}
+
+    listCommand(): string[] {
+        return [this.bin, "list-sessions", "-F", "#{session_name}\t#{session_attached}"];
+    }
+
+    parseSessions(stdout: string): MuxSession[] {
+        const sessions: MuxSession[] = [];
+        for (const line of stdout.trim().split("\n")) {
+            if (!line.trim()) continue;
+            const [name, attachedCount] = line.split("\t");
+            if (name) {
+                sessions.push({
+                    name: name.trim(),
+                    attached: parseInt(attachedCount ?? "0", 10) > 0,
+                });
+            }
+        }
+        return sessions;
+    }
+
+    attachCommand(sessionName: string): string[] {
+        return [this.bin, "attach-session", "-t", sessionName];
+    }
+
+    listClientsCommand(): string[] {
+        return [this.bin, "list-clients", "-F", "#{client_activity}\t#{client_tty}\t#{session_name}"];
+    }
+
+    parseClients(stdout: string): MuxClient[] {
+        const clients: MuxClient[] = [];
+        for (const line of stdout.trim().split("\n")) {
+            if (!line.trim()) continue;
+            const [activity, tty, session] = line.split("\t");
+            if (tty) {
+                clients.push({
+                    tty,
+                    activity: parseInt(activity ?? "0", 10),
+                    session: session ?? "",
+                });
+            }
+        }
+        return clients;
+    }
+
+    switchClientCommand(clientTty: string, sessionName: string): string[] {
+        return [this.bin, "switch-client", "-c", clientTty, "-t", sessionName];
+    }
+}
+
+class ZellijMultiplexer implements Multiplexer {
+    name = "zellij";
+    icon = "Z";
+
+    constructor(private bin: string) {}
+
+    listCommand(): string[] {
+        return [this.bin, "list-sessions", "--no-formatting"];
+    }
+
+    parseSessions(stdout: string): MuxSession[] {
+        const sessions: MuxSession[] = [];
+        for (const line of stdout.trim().split("\n")) {
+            if (!line.trim()) continue;
+            if (line.includes("EXITED")) continue; // skip dead sessions
+            const attached = line.includes("(ATTACH");
+            const name = line.split(/\s+\[/)[0]!.split(/\s+\(/)[0]!.trim();
+            if (name) {
+                sessions.push({ name, attached });
+            }
+        }
+        return sessions;
+    }
+
+    attachCommand(sessionName: string): string[] {
+        return [this.bin, "attach", sessionName];
+    }
+}
+
+/**
+ * Detect which multiplexer to use. tmux takes priority; zellij is the
+ * fallback. Returns null if neither is installed.
+ */
+function detectMultiplexer(): Multiplexer | null {
+    const tmuxBin = GLib.find_program_in_path("tmux");
+    if (tmuxBin) return new TmuxMultiplexer(tmuxBin);
+
+    const zellijBin =
+        GLib.find_program_in_path("zellij") ??
+        (GLib.file_test(`${HOME}/.cargo/bin/zellij`, GLib.FileTest.IS_EXECUTABLE)
+            ? `${HOME}/.cargo/bin/zellij`
+            : null);
+    if (zellijBin) return new ZellijMultiplexer(zellijBin);
+
+    return null;
+}
+
+export default class MuxSessionManagerExtension extends Extension {
     private _indicator: InstanceType<typeof PanelMenu.Button> | null = null;
     private _pollTimerId: number | null = null;
-    private _sessions: ZellijSession[] = [];
+    private _focusTimerId: number | null = null;
+    private _sessions: MuxSession[] = [];
     private _label: St.Label | null = null;
+    private _mux: Multiplexer | null = null;
 
-    enable(): void {
-        this._indicator = new PanelMenu.Button(0.0, "Zellij Session Manager", false);
+    override enable(): void {
+        this._mux = detectMultiplexer();
+
+        this._indicator = new PanelMenu.Button(0.0, "Mux Session Manager", false);
 
         const box = new St.BoxLayout({ style_class: "panel-status-menu-box" });
 
         const icon = new St.Label({
-            text: "Z",
+            text: this._mux?.icon ?? "?",
             y_align: Clutter.ActorAlign.CENTER,
             style_class: "zellij-panel-icon",
         });
@@ -45,16 +173,19 @@ export default class ZellijSessionManagerExtension extends Extension {
 
         this._indicator.add_child(box);
 
+        const menu = this._indicator.menu as PopupMenu.PopupMenu;
+
         // Add initial placeholder
-        this._indicator.menu.addMenuItem(
+        menu.addMenuItem(
             new PopupMenu.PopupMenuItem("Loading…", { reactive: false }),
         );
 
         // Rebuild menu on open
-        this._indicator.menu.connect("open-state-changed", (_menu: any, isOpen: boolean) => {
+        menu.connect("open-state-changed", (_menu, isOpen) => {
             if (isOpen) {
                 this._rebuildMenu();
             }
+            return undefined;
         });
 
         Main.panel.addToStatusArea("zellij-session-manager", this._indicator);
@@ -67,57 +198,58 @@ export default class ZellijSessionManagerExtension extends Extension {
         });
     }
 
-    disable(): void {
+    override disable(): void {
         if (this._pollTimerId !== null) {
             GLib.source_remove(this._pollTimerId);
             this._pollTimerId = null;
+        }
+        if (this._focusTimerId !== null) {
+            GLib.source_remove(this._focusTimerId);
+            this._focusTimerId = null;
         }
 
         this._indicator?.destroy();
         this._indicator = null;
         this._label = null;
         this._sessions = [];
+        this._mux = null;
+    }
+
+    /** Run a command, resolving with its stdout, or null on any failure. */
+    private _runCommand(argv: string[]): Promise<string | null> {
+        return new Promise((resolve) => {
+            try {
+                const proc = Gio.Subprocess.new(
+                    argv,
+                    Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
+                );
+                proc.communicate_utf8_async(null, null, (_proc, result) => {
+                    try {
+                        const [ok, stdout] = proc.communicate_utf8_finish(result);
+                        resolve(ok && proc.get_successful() ? (stdout ?? "") : null);
+                    } catch {
+                        resolve(null);
+                    }
+                });
+            } catch {
+                resolve(null);
+            }
+        });
     }
 
     private _pollSessions(): void {
-        try {
-            const proc = Gio.Subprocess.new(
-                [ZELLIJ_BIN, "list-sessions", "--no-formatting"],
-                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE,
-            );
-
-            proc.communicate_utf8_async(null, null, (_proc, result) => {
-                try {
-                    const [ok, stdout] = proc.communicate_utf8_finish(result);
-                    if (ok && stdout) {
-                        this._sessions = this._parseSessionOutput(stdout);
-                    } else {
-                        this._sessions = [];
-                    }
-                } catch {
-                    this._sessions = [];
-                }
-                this._updateLabel();
-            });
-        } catch {
+        const mux = this._mux;
+        if (!mux) {
             this._sessions = [];
             this._updateLabel();
+            return;
         }
-    }
 
-    private _parseSessionOutput(output: string): ZellijSession[] {
-        const sessions: ZellijSession[] = [];
-        for (const line of output.trim().split("\n")) {
-            if (!line.trim()) continue;
-            const exited = line.includes("EXITED");
-            if (exited) continue; // skip dead sessions
-            const attached = line.includes("(ATTACH");
-            const name = line.split(/\s+\[/)[0]!.split(/\s+\(/)[0]!.trim();
-            if (name) {
-                sessions.push({ name, attached, exited });
-            }
-        }
-        return sessions;
+        // A failure (e.g. tmux with no server running) means no sessions
+        this._runCommand(mux.listCommand()).then((stdout) => {
+            this._sessions = stdout ? mux.parseSessions(stdout) : [];
+            this._updateLabel();
+        });
     }
 
     private _updateLabel(): void {
@@ -128,62 +260,106 @@ export default class ZellijSessionManagerExtension extends Extension {
 
     private _rebuildMenu(): void {
         if (!this._indicator) return;
-        this._indicator.menu.removeAll();
+        const menu = this._indicator.menu as PopupMenu.PopupMenu;
+        menu.removeAll();
+
+        if (!this._mux) {
+            menu.addMenuItem(
+                new PopupMenu.PopupMenuItem("Neither tmux nor zellij found", { reactive: false }),
+            );
+            return;
+        }
 
         if (this._sessions.length === 0) {
-            this._indicator.menu.addMenuItem(new PopupMenu.PopupMenuItem("No sessions", { reactive: false }));
+            menu.addMenuItem(
+                new PopupMenu.PopupMenuItem(`No ${this._mux.name} sessions`, { reactive: false }),
+            );
             return;
         }
 
         for (const session of this._sessions) {
-            const dot = session.attached ? "\u25CF" : "\u25CB";
+            const dot = session.attached ? "●" : "○";
             const label = `${dot}  ${session.name}`;
             const item = new PopupMenu.PopupMenuItem(label);
             item.connect("activate", () => {
                 this._activateSession(session.name);
             });
-            this._indicator.menu.addMenuItem(item);
+            menu.addMenuItem(item);
         }
 
         // Separator + refresh
-        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        const refreshItem = new PopupMenu.PopupMenuItem("\u27F3  Refresh");
+        const refreshItem = new PopupMenu.PopupMenuItem("⟳  Refresh");
         refreshItem.connect("activate", () => {
             this._pollSessions();
         });
-        this._indicator.menu.addMenuItem(refreshItem);
+        menu.addMenuItem(refreshItem);
     }
 
-    private _activateSession(sessionName: string): void {
-        log(`[ZellijExt] activateSession: "${sessionName}"`);
+    private async _activateSession(sessionName: string): Promise<void> {
+        const mux = this._mux;
+        if (!mux) return;
+        log(`[MuxExt] activateSession (${mux.name}): "${sessionName}"`);
 
-        // Try to find an existing Ghostty window attached to this session
+        // 1. A window whose title names the session: just focus it
         const matchingWindow = this._findGhosttyWindow(sessionName);
-
         if (matchingWindow) {
-            log(`[ZellijExt] Found matching window, activating`);
+            log(`[MuxExt] Found matching window, activating`);
             Main.activateWindow(matchingWindow);
-        } else {
-            log(`[ZellijExt] No matching window, launching ghostty`);
-            // Spawn a new Ghostty terminal attached to the session
-            try {
-                const proc = Gio.Subprocess.new(
-                    ["ghostty", "-e", ZELLIJ_BIN, "attach", sessionName],
-                    Gio.SubprocessFlags.NONE,
-                );
-                log(`[ZellijExt] Subprocess spawned, pid: ${proc.get_identifier()}`);
-            } catch (e) {
-                log(`[ZellijExt] Failed to launch: ${e}`);
-                Main.notifyError(
-                    "Zellij Session Manager",
-                    `Failed to launch Ghostty: ${e}`,
-                );
+            return;
+        }
+
+        // 2. An existing client (tmux): switch it to the session instead of
+        //    spawning yet another terminal. GNOME cannot focus terminal tabs,
+        //    so re-using a client is the closest thing to "open the existing
+        //    tab".
+        if (mux.listClientsCommand && mux.parseClients && mux.switchClientCommand) {
+            const stdout = await this._runCommand(mux.listClientsCommand());
+            const clients = stdout ? mux.parseClients(stdout) : [];
+            if (clients.length > 0) {
+                const target = clients.reduce((a, b) => (b.activity > a.activity ? b : a));
+                log(`[MuxExt] Switching client ${target.tty} to "${sessionName}"`);
+                await this._runCommand(mux.switchClientCommand(target.tty, sessionName));
+
+                // Give the terminal a moment to update its title, then focus
+                // it; fall back to the most recent terminal window
+                if (this._focusTimerId !== null) {
+                    GLib.source_remove(this._focusTimerId);
+                }
+                this._focusTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+                    this._focusTimerId = null;
+                    const win =
+                        this._findGhosttyWindow(sessionName) ?? this._findGhosttyWindow(null);
+                    if (win) Main.activateWindow(win);
+                    return GLib.SOURCE_REMOVE;
+                });
+                return;
             }
+        }
+
+        // 3. Nothing to re-use: spawn a new terminal attached to the session
+        log(`[MuxExt] No client to re-use, launching ghostty`);
+        try {
+            const proc = Gio.Subprocess.new(
+                ["ghostty", "-e", ...mux.attachCommand(sessionName)],
+                Gio.SubprocessFlags.NONE,
+            );
+            log(`[MuxExt] Subprocess spawned, pid: ${proc.get_identifier()}`);
+        } catch (e) {
+            log(`[MuxExt] Failed to launch: ${e}`);
+            Main.notifyError(
+                "Mux Session Manager",
+                `Failed to launch Ghostty: ${e}`,
+            );
         }
     }
 
-    private _findGhosttyWindow(sessionName: string): Meta.Window | null {
+    /**
+     * Find the most recently used Ghostty window whose title contains
+     * sessionName. With sessionName null, any Ghostty window matches.
+     */
+    private _findGhosttyWindow(sessionName: string | null): Meta.Window | null {
         const windows = global.get_window_actors();
         let bestMatch: Meta.Window | null = null;
         let bestTimestamp = 0;
@@ -195,17 +371,17 @@ export default class ZellijSessionManagerExtension extends Extension {
             const wmClass = win.get_wm_class();
             if (!wmClass || !wmClass.toLowerCase().includes("ghostty")) continue;
 
-            const title = win.get_title();
-            if (!title) continue;
+            // Both zellij and tmux (with set-titles on) put the session
+            // name in the terminal title
+            if (sessionName !== null) {
+                const title = win.get_title();
+                if (!title || !title.includes(sessionName)) continue;
+            }
 
-            // Zellij sets the title to include the session name
-            // Common patterns: "Zellij (session-name)" or just the session name
-            if (title.includes(sessionName)) {
-                const timestamp = win.get_user_time();
-                if (!bestMatch || timestamp > bestTimestamp) {
-                    bestMatch = win;
-                    bestTimestamp = timestamp;
-                }
+            const timestamp = win.get_user_time();
+            if (!bestMatch || timestamp > bestTimestamp) {
+                bestMatch = win;
+                bestTimestamp = timestamp;
             }
         }
 
