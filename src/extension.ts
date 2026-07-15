@@ -13,10 +13,12 @@ interface MuxSession {
     attached: boolean;
 }
 
-interface MuxClient {
-    tty: string;
-    activity: number;
+interface MuxPane {
     session: string;
+    paneId: string;
+    command: string;
+    bell: boolean;
+    activity: boolean;
 }
 
 interface Multiplexer {
@@ -30,16 +32,41 @@ interface Multiplexer {
     parseSessions(stdout: string): MuxSession[];
     /** Command to attach to a session (run inside a terminal) */
     attachCommand(sessionName: string): string[];
-    /** Command to list attached clients, if the multiplexer supports it */
-    listClientsCommand?(): string[];
-    /** Parse the stdout of listClientsCommand */
-    parseClients?(stdout: string): MuxClient[];
-    /** Command to make an existing client display a different session */
-    switchClientCommand?(clientTty: string, sessionName: string): string[];
+    /** Command to list every pane with its window flags */
+    listPanesCommand?(): string[];
+    /** Parse the stdout of listPanesCommand */
+    parsePanes?(stdout: string): MuxPane[];
+    /** Command to dump the visible contents of a pane */
+    capturePaneCommand?(paneId: string): string[];
 }
 
 const POLL_INTERVAL_SECONDS = 3;
 const HOME = GLib.get_home_dir();
+
+// Foreground commands worth inspecting for an AI agent status line.
+// claude (native install) / node (npm install) / codex (rust binary) etc.
+const AGENT_COMMANDS = new Set([
+    "claude",
+    "codex",
+    "node",
+    "bun",
+    "deno",
+    "python",
+    "python3",
+    "aider",
+]);
+
+// Claude Code and Codex both keep this hint on screen while generating
+const BUSY_MARKER = /esc to interrupt/i;
+
+// Safety cap so a machine with dozens of node panes doesn't spawn a
+// capture-pane storm every poll
+const MAX_STATUS_PANES = 16;
+
+// Pulsing spinner shown next to working sessions, Claude Code style.
+// Kept to a single glyph so working rows stay as narrow as the others.
+const SPINNER_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+const SPINNER_INTERVAL_MS = 200;
 
 class TmuxMultiplexer implements Multiplexer {
     name = "tmux";
@@ -70,28 +97,36 @@ class TmuxMultiplexer implements Multiplexer {
         return [this.bin, "attach-session", "-t", sessionName];
     }
 
-    listClientsCommand(): string[] {
-        return [this.bin, "list-clients", "-F", "#{client_activity}\t#{client_tty}\t#{session_name}"];
+    listPanesCommand(): string[] {
+        return [
+            this.bin,
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{pane_id}\t#{pane_current_command}\t#{window_bell_flag}\t#{window_activity_flag}",
+        ];
     }
 
-    parseClients(stdout: string): MuxClient[] {
-        const clients: MuxClient[] = [];
+    parsePanes(stdout: string): MuxPane[] {
+        const panes: MuxPane[] = [];
         for (const line of stdout.trim().split("\n")) {
             if (!line.trim()) continue;
-            const [activity, tty, session] = line.split("\t");
-            if (tty) {
-                clients.push({
-                    tty,
-                    activity: parseInt(activity ?? "0", 10),
-                    session: session ?? "",
+            const [session, paneId, command, bell, activity] = line.split("\t");
+            if (session && paneId) {
+                panes.push({
+                    session,
+                    paneId,
+                    command: command ?? "",
+                    bell: bell === "1",
+                    activity: activity === "1",
                 });
             }
         }
-        return clients;
+        return panes;
     }
 
-    switchClientCommand(clientTty: string, sessionName: string): string[] {
-        return [this.bin, "switch-client", "-c", clientTty, "-t", sessionName];
+    capturePaneCommand(paneId: string): string[] {
+        return [this.bin, "capture-pane", "-p", "-t", paneId];
     }
 }
 
@@ -145,10 +180,24 @@ function detectMultiplexer(): Multiplexer | null {
 export default class MuxSessionManagerExtension extends Extension {
     private _indicator: InstanceType<typeof PanelMenu.Button> | null = null;
     private _pollTimerId: number | null = null;
-    private _focusTimerId: number | null = null;
     private _sessions: MuxSession[] = [];
     private _label: St.Label | null = null;
     private _mux: Multiplexer | null = null;
+    private _pollInFlight = false;
+
+    // Per-session status, tmux only. "working" = an agent is generating,
+    // "bells" = tmux bell/activity flag, "done" = an agent stopped working
+    // since the session was last opened from the menu (finished, or is
+    // waiting on a permission prompt).
+    private _working = new Set<string>();
+    private _bells = new Set<string>();
+    private _done = new Set<string>();
+    private _paneWorking = new Map<string, string>();
+
+    // Menu rows currently showing the spinner, animated while the menu is open
+    private _spinnerLabels: { label: St.Label; base: string }[] = [];
+    private _spinnerTimerId: number | null = null;
+    private _spinnerFrame = 0;
 
     override enable(): void {
         this._mux = detectMultiplexer();
@@ -184,6 +233,8 @@ export default class MuxSessionManagerExtension extends Extension {
         menu.connect("open-state-changed", (_menu, isOpen) => {
             if (isOpen) {
                 this._rebuildMenu();
+            } else {
+                this._stopSpinner();
             }
             return undefined;
         });
@@ -203,16 +254,18 @@ export default class MuxSessionManagerExtension extends Extension {
             GLib.source_remove(this._pollTimerId);
             this._pollTimerId = null;
         }
-        if (this._focusTimerId !== null) {
-            GLib.source_remove(this._focusTimerId);
-            this._focusTimerId = null;
-        }
+        this._stopSpinner();
 
         this._indicator?.destroy();
         this._indicator = null;
         this._label = null;
         this._sessions = [];
         this._mux = null;
+        this._working.clear();
+        this._bells.clear();
+        this._done.clear();
+        this._paneWorking.clear();
+        this._pollInFlight = false;
     }
 
     /** Run a command, resolving with its stdout, or null on any failure. */
@@ -244,24 +297,125 @@ export default class MuxSessionManagerExtension extends Extension {
             this._updateLabel();
             return;
         }
+        if (this._pollInFlight) return;
+        this._pollInFlight = true;
 
         // A failure (e.g. tmux with no server running) means no sessions
-        this._runCommand(mux.listCommand()).then((stdout) => {
-            this._sessions = stdout ? mux.parseSessions(stdout) : [];
-            this._updateLabel();
-        });
+        this._runCommand(mux.listCommand())
+            .then(async (stdout) => {
+                this._sessions = stdout ? mux.parseSessions(stdout) : [];
+                await this._pollStatus();
+                this._updateLabel();
+                const menu = this._indicator?.menu as PopupMenu.PopupMenu | undefined;
+                if (menu?.isOpen) {
+                    this._rebuildMenu();
+                }
+            })
+            .finally(() => {
+                this._pollInFlight = false;
+            });
+    }
+
+    /**
+     * Refresh per-session agent status (working / bell / done). Only
+     * supported for multiplexers that can list and capture panes (tmux).
+     */
+    private async _pollStatus(): Promise<void> {
+        const mux = this._mux;
+        this._bells.clear();
+
+        // Drop state for sessions that no longer exist
+        const liveNames = new Set(this._sessions.map((s) => s.name));
+        for (const name of [...this._done]) {
+            if (!liveNames.has(name)) this._done.delete(name);
+        }
+
+        if (!mux?.listPanesCommand || !mux.parsePanes || !mux.capturePaneCommand) {
+            this._working.clear();
+            this._paneWorking.clear();
+            return;
+        }
+
+        const stdout = await this._runCommand(mux.listPanesCommand());
+        const panes = stdout ? mux.parsePanes(stdout) : [];
+
+        for (const pane of panes) {
+            if (pane.bell || pane.activity) this._bells.add(pane.session);
+        }
+
+        const candidates = panes
+            .filter((p) => AGENT_COMMANDS.has(p.command))
+            .slice(0, MAX_STATUS_PANES);
+
+        const captures = await Promise.all(
+            candidates.map(async (pane) => ({
+                pane,
+                content: await this._runCommand(mux.capturePaneCommand!(pane.paneId)),
+            })),
+        );
+
+        const nowWorking = new Set<string>();
+        const paneNowWorking = new Map<string, string>();
+        for (const { pane, content } of captures) {
+            if (content !== null && BUSY_MARKER.test(content)) {
+                nowWorking.add(pane.session);
+                paneNowWorking.set(pane.paneId, pane.session);
+            } else if (this._paneWorking.has(pane.paneId)) {
+                // Agent just stopped: finished or waiting for input
+                this._done.add(pane.session);
+            }
+        }
+
+        this._working = nowWorking;
+        this._paneWorking = paneNowWorking;
+
+        // A session that picked work back up no longer needs attention;
+        // neither does one whose window the user is looking at right now.
+        for (const name of [...this._done]) {
+            if (this._working.has(name) || this._sessionHasFocus(name)) {
+                this._done.delete(name);
+            }
+        }
+    }
+
+    /** True if the focused window is a Ghostty window showing this session. */
+    private _sessionHasFocus(sessionName: string): boolean {
+        const win = global.display.get_focus_window();
+        if (!win) return false;
+        const wmClass = win.get_wm_class();
+        if (!wmClass || !wmClass.toLowerCase().includes("ghostty")) return false;
+        const title = win.get_title();
+        return !!title && title.includes(sessionName);
+    }
+
+    private _attentionSessions(): Set<string> {
+        return new Set([...this._bells, ...this._done]);
     }
 
     private _updateLabel(): void {
         if (!this._label) return;
         const count = this._sessions.length;
-        this._label.set_text(count > 0 ? ` ${count}` : "");
+        const attention = this._attentionSessions().size;
+
+        let text = count > 0 ? ` ${count}` : "";
+        if (this._working.size > 0) text += " ✻";
+        if (attention > 0) text += " 🔔";
+        this._label.set_text(text);
+
+        if (attention > 0) {
+            this._label.add_style_class_name("zellij-panel-attention");
+        } else {
+            this._label.remove_style_class_name("zellij-panel-attention");
+        }
     }
 
     private _rebuildMenu(): void {
         if (!this._indicator) return;
         const menu = this._indicator.menu as PopupMenu.PopupMenu;
         menu.removeAll();
+        // removeAll destroyed any labels the spinner timer was updating
+        this._spinnerLabels = [];
+        this._syncSpinner();
 
         if (!this._mux) {
             menu.addMenuItem(
@@ -277,15 +431,35 @@ export default class MuxSessionManagerExtension extends Extension {
             return;
         }
 
-        for (const session of this._sessions) {
+        // Needs-attention sessions first, then working ones, then the rest
+        const attention = this._attentionSessions();
+        const rank = (s: MuxSession): number => {
+            if (attention.has(s.name)) return 0;
+            if (this._working.has(s.name)) return 1;
+            return 2;
+        };
+        const sorted = [...this._sessions].sort((a, b) => rank(a) - rank(b));
+
+        for (const session of sorted) {
             const dot = session.attached ? "●" : "○";
-            const label = `${dot}  ${session.name}`;
-            const item = new PopupMenu.PopupMenuItem(label);
+            const base = `${dot}  ${session.name}`;
+            const working = !attention.has(session.name) && this._working.has(session.name);
+            let status = "";
+            if (attention.has(session.name)) {
+                status = "  🔔";
+            } else if (working) {
+                status = `  ${SPINNER_FRAMES[this._spinnerFrame]}`;
+            }
+            const item = new PopupMenu.PopupMenuItem(`${base}${status}`);
+            if (working) {
+                this._spinnerLabels.push({ label: item.label, base });
+            }
             item.connect("activate", () => {
                 this._activateSession(session.name);
             });
             menu.addMenuItem(item);
         }
+        this._syncSpinner();
 
         // Separator + refresh
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -297,10 +471,38 @@ export default class MuxSessionManagerExtension extends Extension {
         menu.addMenuItem(refreshItem);
     }
 
+    /** Start or stop the spinner timer depending on whether any row needs it. */
+    private _syncSpinner(): void {
+        if (this._spinnerLabels.length === 0) {
+            this._stopSpinner();
+            return;
+        }
+        if (this._spinnerTimerId !== null) return;
+        this._spinnerTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SPINNER_INTERVAL_MS, () => {
+            this._spinnerFrame = (this._spinnerFrame + 1) % SPINNER_FRAMES.length;
+            for (const { label, base } of this._spinnerLabels) {
+                label.set_text(`${base}  ${SPINNER_FRAMES[this._spinnerFrame]}`);
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    private _stopSpinner(): void {
+        if (this._spinnerTimerId !== null) {
+            GLib.source_remove(this._spinnerTimerId);
+            this._spinnerTimerId = null;
+        }
+        this._spinnerLabels = [];
+    }
+
     private async _activateSession(sessionName: string): Promise<void> {
         const mux = this._mux;
         if (!mux) return;
         log(`[MuxExt] activateSession (${mux.name}): "${sessionName}"`);
+
+        // Opening a session acknowledges its notification
+        this._done.delete(sessionName);
+        this._updateLabel();
 
         // 1. A window whose title names the session: just focus it
         const matchingWindow = this._findGhosttyWindow(sessionName);
@@ -310,36 +512,10 @@ export default class MuxSessionManagerExtension extends Extension {
             return;
         }
 
-        // 2. An existing client (tmux): switch it to the session instead of
-        //    spawning yet another terminal. GNOME cannot focus terminal tabs,
-        //    so re-using a client is the closest thing to "open the existing
-        //    tab".
-        if (mux.listClientsCommand && mux.parseClients && mux.switchClientCommand) {
-            const stdout = await this._runCommand(mux.listClientsCommand());
-            const clients = stdout ? mux.parseClients(stdout) : [];
-            if (clients.length > 0) {
-                const target = clients.reduce((a, b) => (b.activity > a.activity ? b : a));
-                log(`[MuxExt] Switching client ${target.tty} to "${sessionName}"`);
-                await this._runCommand(mux.switchClientCommand(target.tty, sessionName));
-
-                // Give the terminal a moment to update its title, then focus
-                // it; fall back to the most recent terminal window
-                if (this._focusTimerId !== null) {
-                    GLib.source_remove(this._focusTimerId);
-                }
-                this._focusTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
-                    this._focusTimerId = null;
-                    const win =
-                        this._findGhosttyWindow(sessionName) ?? this._findGhosttyWindow(null);
-                    if (win) Main.activateWindow(win);
-                    return GLib.SOURCE_REMOVE;
-                });
-                return;
-            }
-        }
-
-        // 3. Nothing to re-use: spawn a new terminal attached to the session
-        log(`[MuxExt] No client to re-use, launching ghostty`);
+        // 2. No matching window: spawn a new terminal attached to the
+        //    session. Never repurpose an existing client; a terminal showing
+        //    another session keeps showing it.
+        log(`[MuxExt] No matching window, launching ghostty`);
         try {
             const proc = Gio.Subprocess.new(
                 ["ghostty", "-e", ...mux.attachCommand(sessionName)],

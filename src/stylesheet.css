@@ -6,3 +6,8 @@
 .zellij-panel-label {
     margin-left: 2px;
 }
+
+.zellij-panel-attention {
+    color: #f5a623;
+    font-weight: bold;
+}
